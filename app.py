@@ -96,6 +96,42 @@ def to_excel_bytes(df_dict):
             df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
     return output.getvalue()
 
+def parse_txt_lbp(file_obj, delimiter_char):
+    """Membaca file .txt mentah dengan pemisah apapun (| / TAB / ; / ,) tanpa meleset."""
+    file_obj.seek(0)
+    raw_bytes = file_obj.read()
+    # Coba decode UTF-8-SIG dulu (menghapus BOM jika ada), fallback ke latin-1
+    try:
+        text_content = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text_content = raw_bytes.decode("latin-1", errors="ignore")
+
+    lines = [ln.rstrip("\r\n") for ln in text_content.splitlines() if ln.strip()]
+    if not lines:
+        return pd.DataFrame()
+
+    # Jika setiap baris diawali dan diakhiri dengan delimiter (misal |col1|col2|), buang pinggirnya
+    has_outer_delim = lines[0].startswith(delimiter_char) and lines[0].endswith(delimiter_char)
+
+    parsed_rows = []
+    for ln in lines:
+        if has_outer_delim and ln.startswith(delimiter_char) and ln.endswith(delimiter_char):
+            ln = ln[1:-1]
+        parsed_rows.append([cell.strip() for cell in ln.split(delimiter_char)])
+
+    header = parsed_rows[0]
+    n_cols = len(header)
+    data_rows = []
+    for r in parsed_rows[1:]:
+        if len(r) == n_cols:
+            data_rows.append(r)
+        elif len(r) > n_cols:
+            data_rows.append(r[:n_cols])
+        else:
+            data_rows.append(r + [""] * (n_cols - len(r)))
+
+    return pd.DataFrame(data_rows, columns=header)
+
 # ==============================================================================
 # 3. SIDEBAR NAVIGASI
 # ==============================================================================
@@ -501,34 +537,52 @@ elif menu == "4. Input Target Bulanan (1x/Bulan)":
             st.success(f"Target periode `{bulan_input}` berhasil disimpan secara permanen!")
 
 # ==============================================================================
-# MODUL 5: UPLOAD & PARSER PRESISI LBP.TXT (37 KOLOM ASLI)
+# MODUL 5: UPLOAD & UNIVERSAL TXT PARSER LBP.TXT
 # ==============================================================================
 elif menu == "5. Upload Data LBP.txt":
     st.header("📤 Upload & Sinkronisasi File Mentah `LBP.txt`")
-    st.caption("Struktur kolom dikunci otomatis ke format asli 37 kolom LBP (Omset menggunakan `Harga Bruto`, diskon tidak mengurangi omset, retur `R` otomatis mengurangi bruto).")
+    st.caption("Mendukung file `.txt` mentah dengan pemisah `|` (Pipe), `TAB`, `;`, atau `,`. Omset menggunakan `Harga Bruto` (diskon tidak mengurangi omset, retur `R` otomatis mengurangi bruto).")
     
     uploaded_file = st.file_uploader("Unggah file LBP.txt", type=["txt", "tsv", "csv"])
     
     if uploaded_file is not None:
-        filter_tim = st.checkbox(
+        uploaded_file.seek(0)
+        sample_raw = uploaded_file.read(4096).decode("latin-1", errors="ignore")
+        first_line = next((ln for ln in sample_raw.splitlines() if ln.strip()), "")
+        
+        with st.expander("👁️ Cek Baris Pertama File Mentah (.txt)"):
+            st.code(first_line, language="text")
+            
+        # Hitung kemunculan pemisah terbanyak pada baris header
+        sep_counts = {"|": first_line.count("|"), "\t": first_line.count("\t"), ";": first_line.count(";"), ",": first_line.count(",")}
+        best_sep = max(sep_counts, key=sep_counts.get)
+        if sep_counts[best_sep] == 0:
+            best_sep = "|"
+            
+        sep_labels = {"|": "| (Pipe)", "\t": "TAB (\\t)", ";": "; (Titik Koma)", ",": ", (Koma)"}
+        sep_keys = list(sep_labels.keys())
+        
+        col_opt1, col_opt2 = st.columns([1, 2])
+        selected_sep = col_opt1.selectbox(
+            "Pemisah Kolom File TXT:",
+            options=sep_keys,
+            index=sep_keys.index(best_sep),
+            format_func=lambda k: sep_labels[k]
+        )
+        filter_tim = col_opt2.checkbox(
             "Filter khusus 6 Salesman MV42 Maros–Pangkep (706013, 706015, 706029, 924503, 924504, 924518)",
             value=True
         )
         
         if st.button("🚀 Proses & Simpan ke Google Sheets", type="primary", use_container_width=True):
             try:
-                with st.spinner("Membaca & memproses file LBP.txt..."):
-                    uploaded_file.seek(0)
-                    df_raw = pd.read_csv(
-                        uploaded_file,
-                        sep="\t",
-                        dtype=str,
-                        index_col=False,
-                        encoding="latin-1",
-                        on_bad_lines="skip"
-                    ).dropna(how="all")
+                with st.spinner("Mem-parsing file TXT & meringkas transaksi..."):
+                    df_raw = parse_txt_lbp(uploaded_file, selected_sep)
                     
-                    # Bersihkan spasi berlebih pada nama kolom (misal "WEEK " -> "WEEK")
+                    if df_raw.empty:
+                        st.error("File TXT kosong atau gagal dibaca.")
+                        st.stop()
+                        
                     df_raw.columns = [str(c).strip() for c in df_raw.columns]
                     
                     required_cols = [
@@ -538,7 +592,12 @@ elif menu == "5. Upload Data LBP.txt":
                     ]
                     missing = [c for c in required_cols if c not in df_raw.columns]
                     if missing:
-                        st.error(f"Kolom berikut tidak ditemukan di file: {missing}. Pastikan file dipisahkan dengan TAB.")
+                        st.error(
+                            f"Kolom berikut tidak ditemukan: {missing}\n\n"
+                            f"Pemisah yang dipakai: `{sep_labels[selected_sep]}` | "
+                            f"Jumlah kolom terbaca: `{len(df_raw.columns)}` | "
+                            f"Daftar kolom terbaca: `{list(df_raw.columns)}`"
+                        )
                         st.stop()
                     
                     kd_sales = df_raw["Kode Sales"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
@@ -551,7 +610,6 @@ elif menu == "5. Upload Data LBP.txt":
                         st.warning("Tidak ada transaksi ditemukan untuk 6 kode salesman MV42 di dalam file ini.")
                         st.stop()
                         
-                    # Ekstrak Tahun dari Tanggal Faktur (DD/MM/YYYY) & Bulan dari Periode
                     tahun_str = df_raw["Tanggal Faktur"].astype(str).str.extract(r"(\d{4})")[0].fillna("2026")
                     bulan_str = df_raw["Periode"].astype(str).str.extract(r"(\d+)")[0].fillna("01").str.zfill(2)
                     tanggal_norm = tahun_str + "-" + bulan_str
@@ -559,7 +617,6 @@ elif menu == "5. Upload Data LBP.txt":
                     week_str = df_raw["WEEK"].astype(str).str.extract(r"(\d+)")[0].fillna("00").str.zfill(2)
                     tahun_minggu_norm = tahun_str + "-W" + week_str
                     
-                    # Hitung Karton: QTYPCS / angka setelah CAR/ pada kolom Kemasan
                     isi_car = pd.to_numeric(
                         df_raw["Kemasan"].astype(str).str.extract(r"CAR/\s*(\d+)")[0],
                         errors="coerce"
@@ -567,7 +624,6 @@ elif menu == "5. Upload Data LBP.txt":
                     qty_pcs = pd.to_numeric(df_raw["QTYPCS"].astype(str).str.replace(",", ""), errors="coerce").fillna(0)
                     qty_ctn = (qty_pcs / isi_car).round(2)
                     
-                    # Omset = Harga Bruto (diskon tidak mengurangi omset, retur R tetap minus)
                     omset_bruto = pd.to_numeric(
                         df_raw["Harga Bruto"].astype(str).str.replace(",", ""),
                         errors="coerce"
@@ -592,7 +648,6 @@ elif menu == "5. Upload Data LBP.txt":
                         "omset_netto": omset_bruto,
                     })
                     
-                    # Agregasi per Periode x Week x Salesman x Outlet x Produk agar ringan & cepat di Google Sheets
                     grp_cols = [
                         "tanggal", "tahun_minggu", "kode_sales", "nama_sales",
                         "kode_outlet", "nama_outlet", "channel", "divisi",

@@ -5,7 +5,6 @@ import plotly.express as px
 from streamlit_gsheets import GSheetsConnection
 from datetime import datetime
 import io
-import re
 
 # ==============================================================================
 # 1. KONFIGURASI HALAMAN & PEMETAAN DIVISI
@@ -25,6 +24,8 @@ DIVISI_MAP = {
     "08": "INSTANT FOOD",
     "16": "HOMECARE"
 }
+
+TEAM_SALES_CODES = {"706013", "706015", "706029", "924503", "924504", "924518"}
 
 DEFAULT_TARGETS_2026_12 = [
     {"bulan_tahun": "2026-12", "kode_sales": "706013", "nama_sales": "M2-TO IRHAM", "level_target": "ALL", "divisi": "ALL", "target_omset": 364558882},
@@ -73,28 +74,14 @@ def map_divisi(val):
         return s
     return s
 
-def normalize_periode(val):
-    """Mengubah berbagai format kolom PERIODE (202612, 12-2026, 2026/12, Des-26) menjadi YYYY-MM."""
-    s = str(val).strip().replace(".0", "")
-    # Format YYYYMM (misal 202612)
-    if re.fullmatch(r"20\d{2}(0[1-9]|1[0-2])", s):
-        return f"{s[:4]}-{s[4:6]}"
-    # Format MMYYYY (misal 122026)
-    if re.fullmatch(r"(0[1-9]|1[0-2])20\d{2}", s):
-        return f"{s[2:6]}-{s[:2]}"
-    # Format YYYY-MM atau YYYY/MM
-    m1 = re.match(r"^(20\d{2})[-/](0?[1-9]|1[0-2])", s)
-    if m1:
-        return f"{m1.group(1)}-{int(m1.group(2)):02d}"
-    # Format DD/MM/YYYY atau MM/YYYY
-    m2 = re.match(r"^(?:\d{1,2}[-/])?(0?[1-9]|1[0-2])[-/](20\d{2})$", s)
-    if m2:
-        return f"{m2.group(2)}-{int(m2.group(1)):02d}"
-    # Fallback pandas to_datetime
-    dt = pd.to_datetime(s, errors="coerce")
-    if pd.notna(dt) and 2020 <= dt.year <= 2035:
-        return dt.strftime("%Y-%m")
-    return s
+def normalize_periode_series(series):
+    s = series.astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    res = s.copy()
+    mask_yyyymm = s.str.match(r"^20\d{2}(0[1-9]|1[0-2])$")
+    res = np.where(mask_yyyymm, s.str[:4] + "-" + s.str[4:6], res)
+    mask_ym = s.str.match(r"^20\d{2}[-/](0?[1-9]|1[0-2])")
+    res = np.where(mask_ym, s.str[:4] + "-" + s.str.extract(r"^20\d{2}[-/](0?[1-9]|1[0-2])")[0].fillna("01").str.zfill(2), res)
+    return pd.Series(res, index=series.index)
 
 def safe_pct(num_series, den_series):
     num = pd.to_numeric(num_series, errors="coerce").fillna(0)
@@ -140,16 +127,16 @@ try:
     df_outlet = load_sheet("master_outlet")
     df_action = load_sheet("action_log")
 except Exception as e:
-    st.error(f"Gagal terhubung ke Google Sheets. Pastikan nama tab sudah sesuai (`trx_harian`, `target_bulanan`, `master_outlet`, `action_log`). Detail: {e}")
+    st.error(f"Gagal terhubung ke Google Sheets. Detail: {e}")
     st.stop()
 
 if not df_trx.empty:
     df_trx["kode_sales"] = df_trx["kode_sales"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
     df_trx["kode_outlet"] = df_trx["kode_outlet"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
-    df_trx["divisi"] = df_trx["divisi"].apply(map_divisi)
+    df_trx["divisi"] = df_trx["divisi"].map(DIVISI_MAP).fillna(df_trx["divisi"].astype(str).str.strip().str.upper())
     df_trx["qty_ctn"] = pd.to_numeric(df_trx["qty_ctn"], errors="coerce").fillna(0)
     df_trx["omset_netto"] = pd.to_numeric(df_trx["omset_netto"], errors="coerce").fillna(0)
-    df_trx["bulan_tahun"] = df_trx["tanggal"].apply(normalize_periode)
+    df_trx["bulan_tahun"] = normalize_periode_series(df_trx["tanggal"])
     df_trx["tahun_minggu"] = df_trx["tahun_minggu"].astype(str).str.strip()
 
 if not df_target.empty:
@@ -161,7 +148,7 @@ if not df_target.empty:
 # MODUL 1: OMSET VS TARGET (ALL & PER DIVISI)
 # ==============================================================================
 if menu == "1. Omset vs Target (All & Divisi)":
-    st.header("📊 Monitoring Omset vs Target (All & Per Divisi)")
+    st.header("📊 Monitoring Omset Bruto vs Target (All & Per Divisi)")
     
     if df_target.empty:
         st.warning("Data target masih kosong. Silakan buka Menu 4 di samping dan klik Simpan Target.")
@@ -184,7 +171,7 @@ if menu == "1. Omset vs Target (All & Divisi)":
         
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Target Area All", f"Rp {total_tgt_area:,.0f}")
-        k2.metric("Actual Omset MTD", f"Rp {total_act_area:,.0f}", f"{ach_area_pct:.1f}%")
+        k2.metric("Actual Omset Bruto MTD", f"Rp {total_act_area:,.0f}", f"{ach_area_pct:.1f}%")
         k3.metric("Gap Target Area", f"Rp {gap_area:,.0f}")
         k4.metric("Required Run Rate / Hari", f"Rp {daily_req:,.0f}/hari")
         
@@ -236,7 +223,7 @@ if menu == "1. Omset vs Target (All & Divisi)":
             fig_div = px.bar(
                 rekap_div.melt(id_vars="divisi", value_vars=["target_omset", "actual_omset"]),
                 x="divisi", y="value", color="variable", barmode="group",
-                title="Target vs Actual per Divisi",
+                title="Target vs Actual Bruto per Divisi",
                 labels={"value": "Omset (Rp)", "divisi": "Divisi"}
             )
             st.plotly_chart(fig_div, use_container_width=True)
@@ -404,8 +391,8 @@ elif menu == "3. Weekly KPI Scorecard & Report":
         wk_ach_pct = (wk_omset / tgt_wk_val * 100.0) if tgt_wk_val > 0 else 0.0
         
         c1, c2, c3, c4, c5, c6 = st.columns(6)
-        c1.metric("Omset Weekly", f"Rp {wk_omset:,.0f}", f"{wk_ach_pct:.1f}% vs Est. Tgt Wk")
-        c2.metric("Volume (CTN)", f"{wk_ctn:,.0f} Ctn")
+        c1.metric("Omset Bruto Weekly", f"Rp {wk_omset:,.0f}", f"{wk_ach_pct:.1f}% vs Est. Tgt Wk")
+        c2.metric("Volume (CTN)", f"{wk_ctn:,.1f} Ctn")
         c3.metric("Outlet Active (OA)", f"{wk_oa} Toko")
         c4.metric("Effective Call (EC)", f"{wk_ec} Call")
         c5.metric("Avg SKU / Toko (MHS)", f"{wk_sku_per_toko:.1f} SKU")
@@ -444,15 +431,15 @@ elif menu == "3. Weekly KPI Scorecard & Report":
 Periode: *{pilih_wk}*
 
 1. *SUMMARY KPI AREA*
-• Omset Weekly: Rp {wk_omset:,.0f} ({wk_ach_pct:.1f}% dari pacing mingguan)
-• Volume: {wk_ctn:,.0f} Ctn
+• Omset Bruto Weekly: Rp {wk_omset:,.0f} ({wk_ach_pct:.1f}% dari pacing mingguan)
+• Volume: {wk_ctn:,.1f} Ctn
 • Outlet Active (OA): {wk_oa} Toko | Effective Call (EC): {wk_ec} Call
 • Avg SKU/Toko: {wk_sku_per_toko:.1f} SKU | Drop Size: Rp {wk_drop_size:,.0f}
 
 2. *PERFORMA PER DIVISI*
 """
             for _, r in kpi_div.iterrows():
-                rep_txt += f"• {r['divisi']}: Rp {r['omset_wk']:,.0f} ({r['ctn_wk']:,.0f} Ctn | {r['oa_wk']} OA)\n"
+                rep_txt += f"• {r['divisi']}: Rp {r['omset_wk']:,.0f} ({r['ctn_wk']:,.1f} Ctn | {r['oa_wk']} OA)\n"
                 
             rep_txt += "\n3. *HIGHLIGHT SALESMAN*\n"
             for _, r in kpi_sales.sort_values("omset_wk", ascending=False).iterrows():
@@ -514,107 +501,135 @@ elif menu == "4. Input Target Bulanan (1x/Bulan)":
             st.success(f"Target periode `{bulan_input}` berhasil disimpan secara permanen!")
 
 # ==============================================================================
-# MODUL 5: UPLOAD & PARSER LBP.TXT
+# MODUL 5: UPLOAD & PARSER PRESISI LBP.TXT (37 KOLOM ASLI)
 # ==============================================================================
 elif menu == "5. Upload Data LBP.txt":
-    st.header("📤 Upload & Sinkronisasi File Mentah `lbp.txt`")
+    st.header("📤 Upload & Sinkronisasi File Mentah `LBP.txt`")
+    st.caption("Struktur kolom dikunci otomatis ke format asli 37 kolom LBP (Omset menggunakan `Harga Bruto`, diskon tidak mengurangi omset, retur `R` otomatis mengurangi bruto).")
     
-    uploaded_file = st.file_uploader("Unggah file lbp.txt (atau .csv / .tsv)", type=["txt", "csv", "tsv"])
+    uploaded_file = st.file_uploader("Unggah file LBP.txt", type=["txt", "tsv", "csv"])
     
     if uploaded_file is not None:
-        try:
-            raw_text = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-            sample_lines = [line for line in raw_text.splitlines() if line.strip()][:5]
-            
-            with st.expander("👁️ Lihat 5 Baris Pertama File Mentah"):
-                for i, l in enumerate(sample_lines):
-                    st.text(f"Baris {i+1}: {l}")
+        filter_tim = st.checkbox(
+            "Filter khusus 6 Salesman MV42 Maros–Pangkep (706013, 706015, 706029, 924503, 924504, 924518)",
+            value=True
+        )
+        
+        if st.button("🚀 Proses & Simpan ke Google Sheets", type="primary", use_container_width=True):
+            try:
+                with st.spinner("Membaca & memproses file LBP.txt..."):
+                    uploaded_file.seek(0)
+                    df_raw = pd.read_csv(
+                        uploaded_file,
+                        sep="\t",
+                        dtype=str,
+                        index_col=False,
+                        encoding="latin-1",
+                        on_bad_lines="skip"
+                    ).dropna(how="all")
                     
-            first_line = sample_lines[0] if sample_lines else ""
-            default_sep = "|" if "|" in first_line else ("\t" if "\t" in first_line else ";")
-            sep_choice = st.selectbox("Pemisah Kolom (Delimiter):", ["|", "\t", ";", ","], index=["|", "\t", ";", ","].index(default_sep))
-            has_header = st.checkbox("Baris pertama adalah nama kolom (Header)", value=True)
-            
-            df_raw = pd.read_csv(
-                io.StringIO(raw_text),
-                sep=sep_choice,
-                header=0 if has_header else None,
-                dtype=str,
-                on_bad_lines="skip"
-            ).dropna(how="all")
-            df_raw.columns = [str(c).strip() for c in df_raw.columns]
-            
-            st.subheader("Pemetaan Kolom `lbp.txt` ke Database")
-            cols = df_raw.columns.tolist()
-            
-            def guess_col(keywords, fallback_idx=0):
-                for idx, c in enumerate(cols):
-                    if any(k == c.lower() or k in c.lower() for k in keywords):
-                        return idx
-                return min(fallback_idx, len(cols) - 1)
-
-            m1, m2, m3, m4 = st.columns(4)
-            c_periode = m1.selectbox("Kolom PERIODE (Bulan):", cols, index=guess_col(["periode", "bulan", "period", "tgl"], 0))
-            c_week = m2.selectbox("Kolom MINGGU / WEEK:", cols, index=guess_col(["week", "minggu", "wk", "pekan"], 1))
-            c_kdsales = m3.selectbox("Kolom KODESALES (706xxx/924xxx):", cols, index=guess_col(["kodesales", "kd_sales", "salescode"], 2))
-            c_nmsales = m4.selectbox("Kolom NAMASALES:", cols, index=guess_col(["namasales", "salesman", "nm_sales"], 3))
-            
-            m5, m6, m7, m8 = st.columns(4)
-            c_kdout = m5.selectbox("Kolom KODEOUTLET:", cols, index=guess_col(["kodeoutlet", "kd_outlet", "custid", "kodecust"], 4))
-            c_nmout = m6.selectbox("Kolom NAMAOUTLET:", cols, index=guess_col(["namaoutlet", "namacust", "outlet", "toko"], 5))
-            c_div = m7.selectbox("Kolom DIVISI (5/6/8/16):", cols, index=guess_col(["divisi", "div", "kddiv"], 6))
-            c_sb = m8.selectbox("Kolom SUBBRAND:", cols, index=guess_col(["subbrand", "brand"], 7))
-            
-            m9, m10, m11, m12 = st.columns(4)
-            c_kdprd = m9.selectbox("Kolom KODEPRODUK:", cols, index=guess_col(["kodeproduk", "kd_prd", "pcode", "sku"], 8))
-            c_prd = m10.selectbox("Kolom NAMAPRODUK:", cols, index=guess_col(["namaproduk", "nama_produk", "item", "barang"], 9))
-            c_qty = m11.selectbox("Kolom QTY (Karton):", cols, index=guess_col(["qty", "ctn", "karton", "dus"], 10))
-            c_omset = m12.selectbox("Kolom OMSET NETTO (Rupiah):", cols, index=guess_col(["netto", "omset", "value", "total", "rp", "amount"], 11))
-            
-            periode_norm = df_raw[c_periode].apply(normalize_periode)
-            tahun_str = periode_norm.str[:4]
-            week_num = df_raw[c_week].astype(str).str.extract(r"(\d+)")[0].fillna("0").str.zfill(2)
-            tahun_minggu_norm = tahun_str + "-W" + week_num
-            
-            df_mapped = pd.DataFrame({
-                "tanggal": periode_norm,
-                "tahun_minggu": tahun_minggu_norm,
-                "kode_sales": df_raw[c_kdsales].astype(str).str.strip(),
-                "nama_sales": df_raw[c_nmsales].astype(str).str.strip(),
-                "kode_outlet": df_raw[c_kdout].astype(str).str.strip(),
-                "nama_outlet": df_raw[c_nmout].astype(str).str.strip(),
-                "channel": "GT",
-                "divisi": df_raw[c_div].apply(map_divisi),
-                "subbrand": df_raw[c_sb].astype(str).str.strip(),
-                "kode_produk": df_raw[c_kdprd].astype(str).str.strip(),
-                "nama_produk": df_raw[c_prd].astype(str).str.strip(),
-                "qty_ctn": pd.to_numeric(df_raw[c_qty].astype(str).str.replace(",", ""), errors="coerce").fillna(0),
-                "omset_netto": pd.to_numeric(df_raw[c_omset].astype(str).str.replace(",", ""), errors="coerce").fillna(0),
-            })
-            
-            df_mapped["id_unik"] = (
-                df_mapped["tanggal"] + "_" + df_mapped["tahun_minggu"] + "_" +
-                df_mapped["kode_sales"] + "_" + df_mapped["kode_outlet"] + "_" +
-                df_mapped["kode_produk"] + "_" + df_mapped["omset_netto"].astype(int).astype(str)
-            )
-            
-            st.divider()
-            if st.button("💾 Proses & Simpan Permanen ke Google Sheets", type="primary", use_container_width=True):
-                with st.spinner("Menyaring duplikat & menyimpan ke Google Sheets..."):
-                    existing_ids = set(df_trx["id_unik"].tolist()) if not df_trx.empty else set()
-                    df_new_only = df_mapped[~df_mapped["id_unik"].isin(existing_ids)]
+                    # Bersihkan spasi berlebih pada nama kolom (misal "WEEK " -> "WEEK")
+                    df_raw.columns = [str(c).strip() for c in df_raw.columns]
                     
-                    if df_new_only.empty:
-                        st.info("Semua transaksi dalam file ini sudah tersimpan di database (0 baris baru).")
+                    required_cols = [
+                        "No Outlet", "Nama Outlet", "Tanggal Faktur", "Kode Sales",
+                        "Pcode", "Nama Produk", "Kemasan", "QTYPCS", "Harga Bruto",
+                        "Channel", "Divisi", "WEEK", "Periode", "Salesman", "SUBBRANDNAME"
+                    ]
+                    missing = [c for c in required_cols if c not in df_raw.columns]
+                    if missing:
+                        st.error(f"Kolom berikut tidak ditemukan di file: {missing}. Pastikan file dipisahkan dengan TAB.")
+                        st.stop()
+                    
+                    kd_sales = df_raw["Kode Sales"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+                    if filter_tim:
+                        mask_tim = kd_sales.isin(TEAM_SALES_CODES)
+                        df_raw = df_raw[mask_tim].copy()
+                        kd_sales = kd_sales[mask_tim]
+                        
+                    if df_raw.empty:
+                        st.warning("Tidak ada transaksi ditemukan untuk 6 kode salesman MV42 di dalam file ini.")
+                        st.stop()
+                        
+                    # Ekstrak Tahun dari Tanggal Faktur (DD/MM/YYYY) & Bulan dari Periode
+                    tahun_str = df_raw["Tanggal Faktur"].astype(str).str.extract(r"(\d{4})")[0].fillna("2026")
+                    bulan_str = df_raw["Periode"].astype(str).str.extract(r"(\d+)")[0].fillna("01").str.zfill(2)
+                    tanggal_norm = tahun_str + "-" + bulan_str
+                    
+                    week_str = df_raw["WEEK"].astype(str).str.extract(r"(\d+)")[0].fillna("00").str.zfill(2)
+                    tahun_minggu_norm = tahun_str + "-W" + week_str
+                    
+                    # Hitung Karton: QTYPCS / angka setelah CAR/ pada kolom Kemasan
+                    isi_car = pd.to_numeric(
+                        df_raw["Kemasan"].astype(str).str.extract(r"CAR/\s*(\d+)")[0],
+                        errors="coerce"
+                    ).fillna(1).replace(0, 1)
+                    qty_pcs = pd.to_numeric(df_raw["QTYPCS"].astype(str).str.replace(",", ""), errors="coerce").fillna(0)
+                    qty_ctn = (qty_pcs / isi_car).round(2)
+                    
+                    # Omset = Harga Bruto (diskon tidak mengurangi omset, retur R tetap minus)
+                    omset_bruto = pd.to_numeric(
+                        df_raw["Harga Bruto"].astype(str).str.replace(",", ""),
+                        errors="coerce"
+                    ).fillna(0)
+                    
+                    div_mapped = df_raw["Divisi"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.upper()
+                    div_mapped = div_mapped.map(DIVISI_MAP).fillna(div_mapped)
+                    
+                    df_clean = pd.DataFrame({
+                        "tanggal": tanggal_norm,
+                        "tahun_minggu": tahun_minggu_norm,
+                        "kode_sales": kd_sales,
+                        "nama_sales": df_raw["Salesman"].astype(str).str.strip(),
+                        "kode_outlet": df_raw["No Outlet"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip(),
+                        "nama_outlet": df_raw["Nama Outlet"].astype(str).str.strip(),
+                        "channel": df_raw["Channel"].astype(str).str.strip(),
+                        "divisi": div_mapped,
+                        "subbrand": df_raw["SUBBRANDNAME"].astype(str).str.strip(),
+                        "kode_produk": df_raw["Pcode"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip(),
+                        "nama_produk": df_raw["Nama Produk"].astype(str).str.strip(),
+                        "qty_ctn": qty_ctn,
+                        "omset_netto": omset_bruto,
+                    })
+                    
+                    # Agregasi per Periode x Week x Salesman x Outlet x Produk agar ringan & cepat di Google Sheets
+                    grp_cols = [
+                        "tanggal", "tahun_minggu", "kode_sales", "nama_sales",
+                        "kode_outlet", "nama_outlet", "channel", "divisi",
+                        "subbrand", "kode_produk", "nama_produk"
+                    ]
+                    df_agg = df_clean.groupby(grp_cols, as_index=False).agg(
+                        qty_ctn=("qty_ctn", "sum"),
+                        omset_netto=("omset_netto", "sum")
+                    )
+                    
+                    df_agg["id_unik"] = (
+                        df_agg["tanggal"] + "_" + df_agg["tahun_minggu"] + "_" +
+                        df_agg["kode_sales"] + "_" + df_agg["kode_outlet"] + "_" +
+                        df_agg["kode_produk"]
+                    )
+                    
+                    periods_in_file = set(zip(df_agg["tanggal"], df_agg["tahun_minggu"]))
+                    cols_save = [
+                        "id_unik", "tanggal", "tahun_minggu", "kode_sales", "nama_sales",
+                        "kode_outlet", "nama_outlet", "channel", "divisi", "subbrand",
+                        "kode_produk", "nama_produk", "qty_ctn", "omset_netto"
+                    ]
+                    
+                    if not df_trx.empty:
+                        keep_mask = [(r["tanggal"], r["tahun_minggu"]) not in periods_in_file for _, r in df_trx.iterrows()]
+                        df_old_kept = df_trx[keep_mask][cols_save]
                     else:
-                        cols_save = ["id_unik", "tanggal", "tahun_minggu", "kode_sales", "nama_sales", "kode_outlet", "nama_outlet", "channel", "divisi", "subbrand", "kode_produk", "nama_produk", "qty_ctn", "omset_netto"]
-                        df_old_clean = df_trx[cols_save] if not df_trx.empty else pd.DataFrame(columns=cols_save)
-                        df_combined = pd.concat([df_old_clean, df_new_only[cols_save]], ignore_index=True)
-                        save_sheet("trx_harian", df_combined)
-                        st.success(f"✅ Berhasil menyimpan **{len(df_new_only)}** transaksi baru ke tab `trx_harian`!")
-            
-            st.subheader(f"Pratinjau Data Terkonversi ({len(df_mapped):,} Baris Siap Simpan)")
-            st.dataframe(df_mapped.head(10), use_container_width=True)
-            
-        except Exception as e:
-            st.error(f"Terjadi kendala saat memproses file lbp.txt: {e}")
+                        df_old_kept = pd.DataFrame(columns=cols_save)
+                        
+                    df_combined = pd.concat([df_old_kept, df_agg[cols_save]], ignore_index=True)
+                    save_sheet("trx_harian", df_combined)
+                    
+                    st.success(
+                        f"✅ Berhasil! **{len(df_raw):,}** baris transaksi tim MV42 telah diringkas menjadi "
+                        f"**{len(df_agg):,}** baris dan disimpan ke tab `trx_harian`."
+                    )
+                    st.dataframe(df_agg.head(20), use_container_width=True, hide_index=True)
+                    
+            except Exception as e:
+                st.error(f"Terjadi error saat memproses LBP.txt: {e}")

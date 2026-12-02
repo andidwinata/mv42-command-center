@@ -72,6 +72,12 @@ def map_divisi(val):
         return s
     return s
 
+def safe_pct(num_series, den_series):
+    num = pd.to_numeric(num_series, errors="coerce").fillna(0)
+    den = pd.to_numeric(den_series, errors="coerce").fillna(0)
+    res = np.where(den > 0, (num / den) * 100.0, 0.0)
+    return pd.Series(res, index=num.index).astype(float).round(1)
+
 def to_excel_bytes(df_dict):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -138,17 +144,17 @@ if menu == "1. Omset vs Target (All & Divisi)":
     if df_target.empty:
         st.warning("Data target masih kosong. Silakan buka Menu 4 di samping dan klik Simpan Target.")
     else:
-        bulan_tersedia = sorted(df_target["bulan_tahun"].unique(), reverse=True)
+        bulan_tersedia = sorted(df_target["bulan_tahun"].dropna().unique(), reverse=True)
         pilih_bulan = st.selectbox("Pilih Periode Bulan:", bulan_tersedia)
         
         tgt_bln = df_target[df_target["bulan_tahun"] == pilih_bulan]
         trx_bln = df_trx[df_trx["bulan_tahun"] == pilih_bulan] if not df_trx.empty else pd.DataFrame(columns=df_trx.columns)
         
         tgt_all_df = tgt_bln[tgt_bln["level_target"] == "ALL"]
-        total_tgt_area = tgt_all_df["target_omset"].sum()
-        total_act_area = trx_bln["omset_netto"].sum() if not trx_bln.empty else 0
-        gap_area = max(0, total_tgt_area - total_act_area)
-        ach_area_pct = (total_act_area / total_tgt_area * 100) if total_tgt_area > 0 else 0
+        total_tgt_area = float(tgt_all_df["target_omset"].sum())
+        total_act_area = float(trx_bln["omset_netto"].sum()) if not trx_bln.empty else 0.0
+        gap_area = max(0.0, total_tgt_area - total_act_area)
+        ach_area_pct = (total_act_area / total_tgt_area * 100.0) if total_tgt_area > 0 else 0.0
         
         col_hk1, _ = st.columns([1, 3])
         sisa_hk = col_hk1.number_input("Sisa Hari Kerja Bulan Ini:", min_value=1, max_value=31, value=24)
@@ -163,11 +169,17 @@ if menu == "1. Omset vs Target (All & Divisi)":
         st.divider()
         
         st.subheader("1️⃣ Pencapaian Omset ALL per Salesman")
-        act_sales_all = trx_bln.groupby("kode_sales", as_index=False)["omset_netto"].sum() if not trx_bln.empty else pd.DataFrame(columns=["kode_sales", "omset_netto"])
-        rekap_sales = pd.merge(tgt_all_df[["kode_sales", "nama_sales", "target_omset"]], act_sales_all, on="kode_sales", how="left").fillna(0)
-        rekap_sales.rename(columns={"omset_netto": "actual_omset"}, inplace=True)
-        rekap_sales["gap"] = (rekap_sales["target_omset"] - rekap_sales["actual_omset"]).clip(lower=0)
-        rekap_sales["ach_%"] = np.where(rekap_sales["target_omset"] > 0, (rekap_sales["actual_omset"] / rekap_sales["target_omset"] * 100), 0).round(1)
+        if not trx_bln.empty:
+            act_sales_all = trx_bln.groupby("kode_sales", as_index=False)["omset_netto"].sum()
+        else:
+            act_sales_all = pd.DataFrame(columns=["kode_sales", "omset_netto"])
+            
+        rekap_sales = pd.merge(tgt_all_df[["kode_sales", "nama_sales", "target_omset"]], act_sales_all, on="kode_sales", how="left")
+        rekap_sales["target_omset"] = pd.to_numeric(rekap_sales["target_omset"], errors="coerce").fillna(0.0)
+        rekap_sales["actual_omset"] = pd.to_numeric(rekap_sales["omset_netto"], errors="coerce").fillna(0.0)
+        rekap_sales.drop(columns=["omset_netto"], inplace=True)
+        rekap_sales["gap"] = (rekap_sales["target_omset"] - rekap_sales["actual_omset"]).clip(lower=0.0)
+        rekap_sales["ach_%"] = safe_pct(rekap_sales["actual_omset"], rekap_sales["target_omset"])
         
         st.dataframe(
             rekap_sales.style.format({"target_omset": "Rp {:,.0f}", "actual_omset": "Rp {:,.0f}", "gap": "Rp {:,.0f}", "ach_%": "{:.1f}%"}),
@@ -179,11 +191,17 @@ if menu == "1. Omset vs Target (All & Divisi)":
         tgt_div_df = tgt_bln[tgt_bln["level_target"] == "DIVISI"]
         
         tgt_div_sum = tgt_div_df.groupby("divisi", as_index=False)["target_omset"].sum()
-        act_div_sum = trx_bln.groupby("divisi", as_index=False)["omset_netto"].sum() if not trx_bln.empty else pd.DataFrame(columns=["divisi", "omset_netto"])
-        rekap_div = pd.merge(tgt_div_sum, act_div_sum, on="divisi", how="left").fillna(0)
-        rekap_div.rename(columns={"omset_netto": "actual_omset"}, inplace=True)
-        rekap_div["gap"] = (rekap_div["target_omset"] - rekap_div["actual_omset"]).clip(lower=0)
-        rekap_div["ach_%"] = np.where(rekap_div["target_omset"] > 0, (rekap_div["actual_omset"] / rekap_div["target_omset"] * 100), 0).round(1)
+        if not trx_bln.empty:
+            act_div_sum = trx_bln.groupby("divisi", as_index=False)["omset_netto"].sum()
+        else:
+            act_div_sum = pd.DataFrame(columns=["divisi", "omset_netto"])
+            
+        rekap_div = pd.merge(tgt_div_sum, act_div_sum, on="divisi", how="left")
+        rekap_div["target_omset"] = pd.to_numeric(rekap_div["target_omset"], errors="coerce").fillna(0.0)
+        rekap_div["actual_omset"] = pd.to_numeric(rekap_div["omset_netto"], errors="coerce").fillna(0.0)
+        rekap_div.drop(columns=["omset_netto"], inplace=True)
+        rekap_div["gap"] = (rekap_div["target_omset"] - rekap_div["actual_omset"]).clip(lower=0.0)
+        rekap_div["ach_%"] = safe_pct(rekap_div["actual_omset"], rekap_div["target_omset"])
         
         c_div1, c_div2 = st.columns([1.3, 1])
         with c_div1:
@@ -203,12 +221,17 @@ if menu == "1. Omset vs Target (All & Divisi)":
             
         pilih_div_detail = st.selectbox("Lihat Rincian Salesman untuk Divisi:", ["COFFEE", "CEREAL", "INSTANT FOOD", "HOMECARE"])
         tgt_sub = tgt_div_df[tgt_div_df["divisi"] == pilih_div_detail]
-        act_sub = trx_bln[trx_bln["divisi"] == pilih_div_detail].groupby("kode_sales", as_index=False)["omset_netto"].sum() if not trx_bln.empty else pd.DataFrame(columns=["kode_sales", "omset_netto"])
+        if not trx_bln.empty:
+            act_sub = trx_bln[trx_bln["divisi"] == pilih_div_detail].groupby("kode_sales", as_index=False)["omset_netto"].sum()
+        else:
+            act_sub = pd.DataFrame(columns=["kode_sales", "omset_netto"])
         
-        detail_sales_div = pd.merge(tgt_sub[["kode_sales", "nama_sales", "target_omset"]], act_sub, on="kode_sales", how="left").fillna(0)
-        detail_sales_div.rename(columns={"omset_netto": "actual_omset"}, inplace=True)
-        detail_sales_div["gap"] = (detail_sales_div["target_omset"] - detail_sales_div["actual_omset"]).clip(lower=0)
-        detail_sales_div["ach_%"] = np.where(detail_sales_div["target_omset"] > 0, (detail_sales_div["actual_omset"] / detail_sales_div["target_omset"] * 100), 0).round(1)
+        detail_sales_div = pd.merge(tgt_sub[["kode_sales", "nama_sales", "target_omset"]], act_sub, on="kode_sales", how="left")
+        detail_sales_div["target_omset"] = pd.to_numeric(detail_sales_div["target_omset"], errors="coerce").fillna(0.0)
+        detail_sales_div["actual_omset"] = pd.to_numeric(detail_sales_div["omset_netto"], errors="coerce").fillna(0.0)
+        detail_sales_div.drop(columns=["omset_netto"], inplace=True)
+        detail_sales_div["gap"] = (detail_sales_div["target_omset"] - detail_sales_div["actual_omset"]).clip(lower=0.0)
+        detail_sales_div["ach_%"] = safe_pct(detail_sales_div["actual_omset"], detail_sales_div["target_omset"])
         
         st.dataframe(
             detail_sales_div.style.format({"target_omset": "Rp {:,.0f}", "actual_omset": "Rp {:,.0f}", "gap": "Rp {:,.0f}", "ach_%": "{:.1f}%"}),
@@ -241,10 +264,11 @@ elif menu == "2. Diagnostic 13W vs 5W & Action Plan":
             g13 = df_13.groupby(group_cols, as_index=False).agg(omset_13w=("omset_netto", "sum"), ctn_13w=("qty_ctn", "sum"), freq_13w=("tahun_minggu", "nunique"))
             g5 = df_5.groupby(group_cols, as_index=False).agg(omset_5w=("omset_netto", "sum"), ctn_5w=("qty_ctn", "sum"), freq_5w=("tahun_minggu", "nunique"))
             m = pd.merge(g13, g5, on=group_cols, how="outer").fillna(0)
-            m["avg_13w"] = m["omset_13w"] / n_13
-            m["avg_5w"] = m["omset_5w"] / n_5
+            m["avg_13w"] = pd.to_numeric(m["omset_13w"], errors="coerce").fillna(0) / n_13
+            m["avg_5w"] = pd.to_numeric(m["omset_5w"], errors="coerce").fillna(0) / n_5
             m["diff_rp"] = m["avg_5w"] - m["avg_13w"]
-            m["var_%"] = np.where(m["avg_13w"] > 0, (m["diff_rp"] / m["avg_13w"] * 100), 100.0).round(1)
+            var_raw = np.where(m["avg_13w"] > 0, (m["diff_rp"] / m["avg_13w"]) * 100.0, 100.0)
+            m["var_%"] = pd.Series(var_raw, index=m.index).astype(float).round(1)
             m["status"] = np.where(m["var_%"] <= -10, "🔴 TURUN", np.where(m["var_%"] >= 5, "🟢 NAIK", "🟡 STAGNAN"))
             return m.sort_values("diff_rp", ascending=True)
 
@@ -283,8 +307,8 @@ elif menu == "2. Diagnostic 13W vs 5W & Action Plan":
             omset_5w=("omset_netto", "sum"), ctn_5w=("qty_ctn", "sum"), wk_beli_5w=("tahun_minggu", "nunique")
         )
         diag_out = pd.merge(o13, o5, on=["kode_outlet", "nama_outlet", "nama_sales"], how="outer").fillna(0)
-        diag_out["avg_13w"] = diag_out["omset_13w"] / n_13
-        diag_out["avg_5w"] = diag_out["omset_5w"] / n_5
+        diag_out["avg_13w"] = pd.to_numeric(diag_out["omset_13w"], errors="coerce").fillna(0) / n_13
+        diag_out["avg_5w"] = pd.to_numeric(diag_out["omset_5w"], errors="coerce").fillna(0) / n_5
         diag_out["diff_rp"] = diag_out["avg_5w"] - diag_out["avg_13w"]
         
         def diagnose_outlet(row):
@@ -346,16 +370,16 @@ elif menu == "3. Weekly KPI Scorecard & Report":
         df_wk = df_trx[df_trx["tahun_minggu"] == pilih_wk]
         bln_wk = df_wk["bulan_tahun"].mode()[0]
         
-        tgt_bln_val = df_target[(df_target["bulan_tahun"] == bln_wk) & (df_target["level_target"] == "ALL")]["target_omset"].sum() if not df_target.empty else 0
+        tgt_bln_val = float(df_target[(df_target["bulan_tahun"] == bln_wk) & (df_target["level_target"] == "ALL")]["target_omset"].sum()) if not df_target.empty else 0.0
         tgt_wk_val = tgt_bln_val / 4.33
         
-        wk_omset = df_wk["omset_netto"].sum()
-        wk_ctn = df_wk["qty_ctn"].sum()
+        wk_omset = float(df_wk["omset_netto"].sum())
+        wk_ctn = float(df_wk["qty_ctn"].sum())
         wk_oa = df_wk[df_wk["qty_ctn"] > 0]["kode_outlet"].nunique()
         wk_ec = df_wk.groupby(["tanggal", "kode_outlet"]).ngroups
-        wk_sku_per_toko = df_wk.groupby("kode_outlet")["kode_produk"].nunique().mean() if wk_oa > 0 else 0
-        wk_drop_size = wk_omset / wk_ec if wk_ec > 0 else 0
-        wk_ach_pct = (wk_omset / tgt_wk_val * 100) if tgt_wk_val > 0 else 0
+        wk_sku_per_toko = df_wk.groupby("kode_outlet")["kode_produk"].nunique().mean() if wk_oa > 0 else 0.0
+        wk_drop_size = wk_omset / wk_ec if wk_ec > 0 else 0.0
+        wk_ach_pct = (wk_omset / tgt_wk_val * 100.0) if tgt_wk_val > 0 else 0.0
         
         c1, c2, c3, c4, c5, c6 = st.columns(6)
         c1.metric("Omset Weekly", f"Rp {wk_omset:,.0f}", f"{wk_ach_pct:.1f}% vs Est. Tgt Wk")
@@ -379,7 +403,7 @@ elif menu == "3. Weekly KPI Scorecard & Report":
         if not df_target.empty:
             tgt_s = df_target[(df_target["bulan_tahun"] == bln_wk) & (df_target["level_target"] == "ALL")][["kode_sales", "target_omset"]]
             kpi_sales = pd.merge(kpi_sales, tgt_s, on="kode_sales", how="left").fillna(0)
-            kpi_sales["kontribusi_ke_tgt_bln_%"] = np.where(kpi_sales["target_omset"] > 0, (kpi_sales["omset_wk"] / kpi_sales["target_omset"] * 100), 0).round(1)
+            kpi_sales["kontribusi_ke_tgt_bln_%"] = safe_pct(kpi_sales["omset_wk"], kpi_sales["target_omset"])
             
         st.dataframe(kpi_sales, use_container_width=True, hide_index=True)
         
@@ -456,8 +480,8 @@ elif menu == "4. Input Target Bulanan (1x/Bulan)":
         }
     )
     
-    tot_all_preview = edited_target[edited_target["level_target"] == "ALL"]["target_omset"].sum()
-    tot_div_preview = edited_target[edited_target["level_target"] == "DIVISI"]["target_omset"].sum()
+    tot_all_preview = pd.to_numeric(edited_target[edited_target["level_target"] == "ALL"]["target_omset"], errors="coerce").fillna(0).sum()
+    tot_div_preview = pd.to_numeric(edited_target[edited_target["level_target"] == "DIVISI"]["target_omset"], errors="coerce").fillna(0).sum()
     st.caption(f"Preview Total Target ALL Salesman: **Rp {tot_all_preview:,.0f}** | Total Target Divisi (4 Divisi): **Rp {tot_div_preview:,.0f}**")
     
     if st.button("💾 Simpan Target Bulanan ke Google Sheets", type="primary"):
